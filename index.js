@@ -7,6 +7,14 @@ const fs = require("fs");
 const os = require("os");
 const multer = require("multer");
 const { app, BrowserWindow, screen, session, dialog } = require("electron");
+if (!app) {
+  console.error(
+    "Electron app API is unavailable. Start with `npm start` (electron .) and ensure ELECTRON_RUN_AS_NODE is not set."
+  );
+  process.exit(1);
+}
+app.commandLine.appendSwitch("no-sandbox");
+app.commandLine.appendSwitch("disable-gpu-sandbox");
 const { exec } = require('child_process');
 
 // ===== Express & Socket.IO =====
@@ -497,8 +505,13 @@ async function startServer() {
     setupImagesApi(appExpress, io);
 
     // Start server
-    server.listen(serverPort, () => {
-      console.log(`Server running on http://${ownip}:${serverPort}`);
+    await new Promise((resolve, reject) => {
+      server.once("error", reject);
+      server.listen(serverPort, () => {
+        server.removeListener("error", reject);
+        console.log(`Server running on http://${ownip}:${serverPort}`);
+        resolve();
+      });
     });
   } catch (err) {
     console.error("Failed to start server:", err.message);
@@ -593,6 +606,7 @@ function createWindow() {
   };
 
   displayWindow = new BrowserWindow(displayWindowOptions);
+  attachWindowDiagnostics(displayWindow, broadcastUrl, "DisplayWindow");
   displayWindow.loadURL(broadcastUrl);
   displayWindow.setFullScreen(true);
   displayWindow.on("closed", handleWindowClosed);
@@ -604,9 +618,26 @@ function createWindow() {
     frame: true,
     autoHideMenuBar: true
   });
+  attachWindowDiagnostics(kioskWindow, kioskUrl, "KioskWindow");
   kioskWindow.loadURL(kioskUrl);
   kioskWindow.setFullScreen(true);
   kioskWindow.on("closed", handleWindowClosed);
+}
+
+function attachWindowDiagnostics(win, targetUrl, label) {
+  let retries = 0;
+  win.webContents.on("did-fail-load", (_event, errorCode, errorDescription, validatedURL) => {
+    console.error(`[${label}] Failed to load ${validatedURL}: ${errorDescription} (${errorCode})`);
+    if (retries < 5 && !win.isDestroyed()) {
+      retries += 1;
+      setTimeout(() => {
+        if (!win.isDestroyed()) win.loadURL(targetUrl);
+      }, 1000);
+    }
+  });
+  win.webContents.on("render-process-gone", (_event, details) => {
+    console.error(`[${label}] Renderer process gone:`, details);
+  });
 }
 
 function handleWindowClosed() {
@@ -616,8 +647,7 @@ function handleWindowClosed() {
 }
 
 // ===== Electron App Events =====
-app.whenReady().then(createWindow);
-app.whenReady().then();
+// Window creation is coordinated with serverReady below.
 
 app.on("activate", () => {
   if (BrowserWindow.getAllWindows().length === 0) createWindow();
@@ -672,5 +702,8 @@ process.on("unhandledRejection", (reason, promise) => {
 });
 
 
-// Start the server
-startServer();
+// Start the server and open Electron windows once both server & app are ready
+const serverReady = startServer();
+Promise.all([app.whenReady(), serverReady]).then(() => {
+  createWindow();
+});
